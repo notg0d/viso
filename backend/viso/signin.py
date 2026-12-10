@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import sys
 import threading
-from time import sleep
 
 # -I ignores PYTHONPATH and user site packages. Only this installed code root is added.
 ROOT = Path(__file__).resolve().parents[2]
@@ -93,7 +92,7 @@ def verify(host, emit, acknowledge, start=None):
         elif message != last_message:
             emit({"event": "status", "message": message})
             last_message = message
-        sleep(.025)
+        host.wait_for_attempt_frame()
 
 
 def main():

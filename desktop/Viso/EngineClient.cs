@@ -32,10 +32,13 @@ namespace Viso
         private readonly Process process;
         private readonly StreamWriter input;
         private readonly object gate = new object();
+        private readonly object previewGate = new object();
+        private Dictionary<string, object> pendingPreview;
+        private bool decodingPreview;
         private readonly Dictionary<int, TaskCompletionSource<Dictionary<string, object>>> pending = new Dictionary<int, TaskCompletionSource<Dictionary<string, object>>>();
         private readonly TaskCompletionSource<bool> models = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         private int sequence;
-        private bool disposed;
+        private volatile bool disposed;
         public event Action<Dictionary<string, object>> Event;
 
         public EngineClient(string root, bool ephemeral) : this(root, ephemeral, AppPaths.DataDirectory(root)) { }
@@ -69,8 +72,11 @@ namespace Viso
                 {
                     var message = Json.Decode(line);
                     if (message.Get("event") != null) {
-                        if (message.Text("event") == "engine_ready") models.TrySetResult(true);
-                        var handler = Event; if (handler != null) handler(message); continue;
+                        string kind = message.Text("event");
+                        if (kind == "engine_ready") models.TrySetResult(true);
+                        if (kind == "preview") OfferPreview(message);
+                        else { var handler = Event; if (handler != null) handler(message); }
+                        continue;
                     }
                     int id = Convert.ToInt32(message.Get("id"));
                     TaskCompletionSource<Dictionary<string, object>> completion;
@@ -81,6 +87,34 @@ namespace Viso
                 FailPending("Recognition engine closed. Restart Viso to reconnect.");
             }
             catch (Exception) { if (!disposed) FailPending("Recognition engine disconnected. Restart Viso to reconnect."); }
+        }
+
+        private void OfferPreview(Dictionary<string, object> message)
+        {
+            lock (previewGate) {
+                if (disposed) return;
+                // One decode in progress, one newest pending frame. Never queue
+                // another decode for each line if the presenter falls behind.
+                pendingPreview = message;
+                if (decodingPreview) return;
+                decodingPreview = true;
+            }
+            ThreadPool.QueueUserWorkItem(DrainPreviews);
+        }
+
+        private void DrainPreviews(object state)
+        {
+            while (true) {
+                Dictionary<string, object> message;
+                lock (previewGate) {
+                    message = disposed ? null : pendingPreview;
+                    pendingPreview = null;
+                    if (message == null) { decodingPreview = false; return; }
+                }
+                var handler = Event;
+                try { if (handler != null && !disposed) handler(message); }
+                catch (Exception) { /* Optional preview must not close the command reader. */ }
+            }
         }
 
         private void FailPending(string message)
@@ -137,6 +171,7 @@ namespace Viso
                 foreach (var item in pending.Values) item.TrySetCanceled();
                 pending.Clear();
             }
+            lock (previewGate) pendingPreview = null;
             try { if (!process.WaitForExit(4000)) process.Kill(); process.WaitForExit(); } catch { }
             process.Dispose();
         }

@@ -7,7 +7,7 @@ from time import monotonic
 import numpy as np
 
 from .recognition import DEFAULT_THRESHOLD, MODEL_ID, FaceEngine, InputError, Observation, ProfileMatcher, decode_image, normalized, similarity
-from .sessions import Attempt
+from .sessions import ATTEMPT_TIMEOUT, Attempt
 from .enrollment import Enrollment, ENROLLMENT_VERSION, STEPS
 from .storage import ProfileStore
 
@@ -32,7 +32,7 @@ class SandboxService:
 
     def status(self) -> dict:
         return {
-            "version": "0.8.5",
+            "version": "0.8.6",
             "mode": "sandbox",
             "token": self.token,
             "engine": {"ready": self.engine is not None, "loading": self.engine_loading, "id": MODEL_ID, "message": self.engine_error},
@@ -92,7 +92,7 @@ class SandboxService:
         allowance for initial request transit. This sandbox cannot attest cameras.
         """
         received = monotonic()
-        if received - attempt.started_at > 20:
+        if received - attempt.started_at > ATTEMPT_TIMEOUT:
             return {"observation": Observation(0, "Test expired.").public(),
                     "attempt": attempt.observe(None, now=received)}
         frames = data.get("frames")

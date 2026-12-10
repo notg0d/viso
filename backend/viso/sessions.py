@@ -8,6 +8,7 @@ from .attention import Attention, EyeCalibration, apply_eye_state, open_measurem
 
 MOTION_GRACE = .2
 MATCH_MARGIN = .06
+ATTEMPT_TIMEOUT = 20
 
 
 def box_overlap(first: list | None, second: list | None) -> float:
@@ -80,7 +81,7 @@ class Attempt:
         now = monotonic() if now is None else now
         if self.state != "scanning":
             return self.public()
-        if now - self.started_at > 20:
+        if now - self.started_at > ATTEMPT_TIMEOUT:
             self.reset("Test expired. Start again for a fresh blink challenge.")
             self.state = "expired"
             return self.public()

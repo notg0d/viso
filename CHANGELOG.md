@@ -2,7 +2,15 @@
 
 [Project overview](README.md) · [Development and validation](docs/development.md#validate-changes)
 
-The [0.8.5 complete installer](https://github.com/notg0d/viso/releases/tag/v0.8.5) and [0.8.1 desktop-only ZIP](https://github.com/notg0d/viso/releases/tag/v0.8.1) are experimental pre-releases. Earlier release assets remain unchanged. Production code and shared docs stay on `main`; regression suites and benchmarks stay on `test`. Desktop and separately installed sign-in components can have different versions.
+The [0.8.6 complete installer](https://github.com/notg0d/viso/releases/tag/v0.8.6) and [0.8.1 desktop-only ZIP](https://github.com/notg0d/viso/releases/tag/v0.8.1) are experimental pre-releases. Earlier release assets remain unchanged. Production code and shared docs stay on `main`; regression suites and benchmarks stay on `test`. Desktop and separately installed sign-in components can have different versions.
+
+## 0.8.6 — frame-driven scans (experimental pre-release)
+
+- Start desktop and sign-in recognition when a camera frame is ready. Keep ordered scan batches and a timeout for a stalled camera.
+- Encode and decode desktop previews off the capture and command-reader threads. When preview work falls behind, keep only the newest pending preview.
+- Export desktop timings for the first scan frame, blink prompt, prompt acknowledgment and result. Report the OpenCV thread count and the camera buffer-overrun count.
+- Add a bounded `VISO_OPENCV_THREADS` override. Keep four threads by default, or fewer if fewer logical CPUs are available. OpenBLAS, model weights, match thresholds and fresh blink requirements are unchanged.
+- Apply the complete installer to update the separate Windows sign-in service. Physical unlock and cold-boot latency remain unmeasured for this release.
 
 ## 0.8.5 — leaner recognition workers (experimental pre-release)
 

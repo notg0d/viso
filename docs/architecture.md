@@ -13,8 +13,8 @@ Viso.exe — C# / WPF, .NET Framework 4.8 (x64)
                     │ private pipes, no listening port
 Python native worker (backend/viso/native.py)
   ├─ DirectShow-first camera thread, bounded startup fallback, six-frame queue
-  ├─ 15 Hz preview events, coalesced before WPF presentation
-  ├─ Serialized recognition and enrollment/attempt commands
+  ├─ Preview at up to 15 Hz; separate, bounded encode and decode work
+  ├─ Frame-ready notices drive serialized recognition and enrollment
   ├─ Explicit native prompt acknowledgment discards pre-prompt camera frames
   └─ Existing SandboxService, ONNX/MediaPipe models and DPAPI store
 ```
@@ -53,7 +53,7 @@ The service retains one unused model-only standby between sign-ins, including wh
 
 The standby reads each model once and passes those verified bytes to OpenCV/MediaPipe. Blank-input inference initializes native execution before readiness, without a profile, eye calibration or camera access. Initialization has a 30-second deadline; failed preparation retires the standby. Each scan consumes and destroys its worker. A replacement loads only when no worker is active and the service is neither suspended nor stopped. Automatic maintenance wake does not start a replacement.
 
-A cold worker receives the selected verification request while a separate thread prepares its models. Camera startup and exposure calibration can overlap that preparation. Idle standby and profile-validation requests never open a camera. Recognition waits for both stages, then discards startup frames before a fresh attempt. The service reports cold preparation immediately. One camera semaphore, cancellable attempt deadlines, Job containment and vault revision checks still apply.
+A cold worker receives the selected verification request while a separate thread prepares its models. Camera startup and exposure calibration can overlap that preparation. Idle standby and profile-validation requests never open a camera. Recognition waits for both stages, then discards startup frames before a fresh attempt. After each batch, the worker waits for a new frame, a camera fault, or a deadline. The service reports cold preparation immediately. One camera semaphore, cancellable attempt deadlines, Job containment and vault revision checks still apply.
 
 Logon, unlock, logoff and disconnect increment the affected session's verification generation and close its worker and result pipe. This also cancels pending Viso results when another provider signs the user in. Other connected sessions retain their own verification generation. Previously delivered credentials remain subject to the provider's one-use rules.
 
@@ -136,7 +136,11 @@ Unlock references train only on fully matched strict-open frames in the initial 
 
 ### Capture timing
 
-The native capture thread retains up to six immutable raw BGR frames at the driver's negotiated cadence, sampling at up to 40 Hz. Only the desktop preview is encoded: at most 15 Hz, a 720-pixel long edge, JPEG quality 80. Sign-in disables preview encoding entirely. Recognition uses the original frame up to a 960-pixel long edge, and repeated polling of one captured frame cannot advance enrollment. Native timestamps use the same process monotonic clock as the attempt. Stop drops retained images before waiting on the driver; a late read cannot repopulate the stopped queue.
+The native capture thread retains up to six immutable raw BGR frames at the driver's negotiated cadence. Sampling runs at up to 40 Hz. A frame-ready notice requests the next desktop recognition batch. A watchdog checks for a stalled camera if frame-ready notices stop. Sign-in waits for frames directly and does not encode previews.
+
+The desktop encodes previews off the capture thread at up to 15 Hz. Previews have a 720-pixel long edge and use JPEG quality 80. The desktop decodes previews off the command reader. Each stage keeps only its newest pending preview. Recognition uses the original frame up to a 960-pixel long edge. The same captured frame cannot advance enrollment twice. Native timestamps use the same monotonic clock as the attempt. Stop drops retained camera frames before waiting on the driver. A late read cannot refill the stopped queue.
+
+Desktop diagnostic exports include the first frame, first prompt, first prompt acknowledgment, and result times when available. These times are in milliseconds from the start of the verification attempt. Camera startup time is separate. The buffer-overrun count includes frames evicted while the camera runs without a scan.
 
 Camera startup tries negotiated DirectShow, default DirectShow and default Media Foundation once each, serially, within one 12-second budget. A nonempty BGR uint8 frame is mandatory; failed handles are released before fallback. Blocked calls retain the one-owner restriction and 3-second stop join; release failures prohibit reuse. Streaming interruption never triggers fallback or resumes old evidence. Numeric indices can differ between backends; physical/multi-camera mapping is unverified. The public v0.8.1 ZIP retains its earlier capture implementation.
 

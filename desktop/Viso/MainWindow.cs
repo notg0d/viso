@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -25,6 +26,7 @@ namespace Viso
         private readonly bool ephemeral, smoke;
         private EngineClient engine;
         private readonly DispatcherTimer timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(66) };
+        private readonly Stopwatch scanTickClock = new Stopwatch();
         private Dictionary<string, object> status = Json.Data();
         private readonly List<Dictionary<string, object>> events = new List<Dictionary<string, object>>();
         private readonly List<string> images = new List<string>();
@@ -37,7 +39,8 @@ namespace Viso
         private DateTime faceLightingUntil;
         private int epoch;
         private string page = "face", operation = "";
-        private bool busy, ticking, cameraOn, closed, initialized;
+        private bool busy, ticking, tickPending, tickScheduled, cameraOn, initialized;
+        private volatile bool closed;
         private int cameraIndex;
         public int ExitCode { get; private set; }
         private EnrollmentRing Ring { get { return Find<EnrollmentRing>("FaceRing"); } }
@@ -67,7 +70,12 @@ namespace Viso
             SystemParameters.StaticPropertyChanged += OnSystemSettings;
             SystemEvents.SessionSwitch += OnSessionSwitch;
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
-            timer.Tick += async delegate { PresentPreview(); await Tick(); };
+            timer.Tick += delegate {
+                PresentPreview();
+                // Inference normally wakes on a frame notice. Keep a watchdog
+                // for a driver that stops producing frames without an error.
+                if (!ticking && scanTickClock.ElapsedMilliseconds >= 750) RequestFrameTick(cameraGeneration);
+            };
         }
 
         private void Click(string name, Func<Task> action, bool guarded = true)
@@ -106,6 +114,8 @@ namespace Viso
                     operation = "attempt"; Show("SuccessBadge", false); Ring.Set(0, 0, 0, 0, false); ApplyAttempt(result.Child("attempt")); Log("Live unlock test started.");
                 }
                 Ring.Active = true;
+                scanTickClock.Restart();
+                RequestFrameTick(cameraGeneration);
             });
             Click("CancelAction", Cancel, false);
             Click("InspectFrame", async delegate {
@@ -226,7 +236,7 @@ namespace Viso
             try { await action(); }
             catch (OperationCanceledException) { }
             catch (Exception error) { if (!closed) Fail(error); }
-            finally { busy = false; if (!closed) UpdateControls(); }
+            finally { busy = false; if (!closed) { UpdateControls(); ScheduleFrameTick(); } }
         }
         private void Fail(Exception error)
         {
@@ -236,12 +246,24 @@ namespace Viso
         private void EngineEvent(Dictionary<string, object> message)
         {
             if (closed) return;
-            if (message.Text("event") == "preview")
+            if (message.Text("event") == "frames_available")
+            {
+                int generation = (int)message.Number("generation");
+                window.Dispatcher.BeginInvoke(new Action(delegate { RequestFrameTick(generation); }));
+            }
+            else if (message.Text("event") == "preview")
             {
                 try
                 {
+                    int generation = (int)message.Number("generation");
+                    lock (previewGate) { if (generation <= 0 || generation != previewGeneration) return; }
                     BitmapSource frame = DecodeBitmap(Convert.FromBase64String(message.Text("image")), 720);
-                    lock (previewGate) { nextPreview = frame; previewGeneration = (int)message.Number("generation"); nextLighting = message.Child("lighting"); nextExposure = message.Text("exposure"); }
+                    lock (previewGate) {
+                        if (!closed && generation == previewGeneration) {
+                            nextPreview = frame;
+                            nextLighting = message.Child("lighting"); nextExposure = message.Text("exposure");
+                        }
+                    }
                 }
                 catch { }
             }
@@ -262,13 +284,30 @@ namespace Viso
             Dictionary<string, object> lighting = null; string exposure = null;
             lock (previewGate) {
                 if (cameraOn && previewGeneration == cameraGeneration) { preview = nextPreview; lighting = nextLighting; exposure = nextExposure; }
-                nextPreview = null; nextLighting = null;
+                nextPreview = null; nextLighting = null; nextExposure = null;
             }
             if (preview != null) {
                 SetPreview(preview);
                 if (DateTime.UtcNow >= faceLightingUntil) ApplyLighting(lighting);
                 ApplyExposure(exposure);
             }
+        }
+        private bool Sampling { get { return operation == "enrollment" || operation == "attempt"; } }
+        private void RequestFrameTick(int generation)
+        {
+            if (closed || !cameraOn || generation != cameraGeneration || !Sampling) return;
+            tickPending = true;
+            ScheduleFrameTick();
+        }
+        private void ScheduleFrameTick()
+        {
+            if (!tickPending || tickScheduled || ticking || busy || closed || !cameraOn || !Sampling) return;
+            tickScheduled = true;
+            window.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(async delegate {
+                tickScheduled = false;
+                if (!tickPending || ticking || busy || closed || !cameraOn || !Sampling) return;
+                await Tick();
+            }));
         }
         private void SetPreview(BitmapSource frame)
         {
@@ -283,6 +322,7 @@ namespace Viso
             catch { ClearPreview(); throw; }
             if (ticket != epoch || closed || window.WindowState == WindowState.Minimized) throw new OperationCanceledException();
             cameraOn = true; cameraGeneration = (int)result.Number("generation");
+            lock (previewGate) previewGeneration = cameraGeneration;
             faceLightingUntil = DateTime.MinValue; ApplyLighting(result.Child("lighting")); ApplyExposure(result.Text("exposure"));
             timer.Start();
             Text("CameraStatus", "Live · on this PC"); Find<System.Windows.Shapes.Ellipse>("CameraDot").Fill = Brush("#65C7A0");
@@ -291,7 +331,7 @@ namespace Viso
         }
         private async Task StopCamera()
         {
-            epoch++; operation = ""; Ring.Active = false;
+            epoch++; operation = ""; tickPending = false; scanTickClock.Reset(); Ring.Active = false;
             timer.Stop();
             bool wasOn = cameraOn;
             cameraOn = false; ClearPreview();
@@ -300,7 +340,7 @@ namespace Viso
         }
         private void ClearPreview()
         {
-            lock (previewGate) { nextPreview = null; nextLighting = null; }
+            lock (previewGate) { previewGeneration = 0; nextPreview = null; nextLighting = null; nextExposure = null; }
             SetPreview(null);
             faceLightingUntil = DateTime.MinValue;
             Text("LightingMetric", "Lighting · camera off"); Find<TextBlock>("LightingMetric").Foreground = Brush("#A6B1C0");
@@ -311,14 +351,14 @@ namespace Viso
         {
             Find<PasswordBox>("SignInPassword").Clear();
             if (closed || engine == null) return;
-            epoch++; operation = ""; cameraOn = false; timer.Stop(); Ring.Reset(); ClearPreview(); UpdateControls();
+            epoch++; operation = ""; tickPending = false; scanTickClock.Reset(); cameraOn = false; timer.Stop(); Ring.Reset(); ClearPreview(); UpdateControls();
             try { await engine.Send("camera.stop"); } catch { }
             if (!closed) { CaptureIdle(); UpdateControls(); }
         }
         private async Task Cancel()
         {
             if (operation == "saving" || operation == "finishing" || busy || closed) return;
-            epoch++; operation = ""; Ring.Reset(); Show("SuccessBadge", false);
+            epoch++; operation = ""; tickPending = false; scanTickClock.Reset(); Ring.Reset(); Show("SuccessBadge", false);
             if (engine != null) await Run(async delegate { await engine.Send("cancel"); Log("Operation canceled. Simulator locked."); });
             CaptureIdle(); UpdateControls();
         }
@@ -362,8 +402,9 @@ namespace Viso
         }
         private async Task Tick()
         {
-            if (ticking || busy || closed || !cameraOn || (operation != "enrollment" && operation != "attempt")) return;
-            ticking = true; int ticket = epoch; string current = operation; Exception failure = null;
+            if (ticking || busy || closed || !cameraOn || !Sampling) return;
+            ticking = true; tickPending = false; int ticket = epoch; string current = operation; Exception failure = null;
+            scanTickClock.Restart();
             try
             {
                 var result = await engine.Send(current + ".tick");
@@ -375,14 +416,14 @@ namespace Viso
                     if (enrollment.Text("state") == "expired") throw new InvalidOperationException(enrollment.Text("message"));
                     if (enrollment.Text("state") == "ready")
                     {
-                        operation = "saving"; UpdateControls(); Text("CaptureFeedback", "Saving your face profile…");
+                        operation = "saving"; tickPending = false; UpdateControls(); Text("CaptureFeedback", "Saving your face profile…");
                         status = await engine.Send("enrollment.finish");
                         if (ticket != epoch || closed) return;
                         UpdateStatus(); EnrollmentSaved();
                         Log("Enrolled " + status.Child("profile").Text("name") + " with " + status.Child("profile").Number("samples") + " circular views.", "success");
                         await engine.Send("camera.stop");
                         if (ticket != epoch || closed) return;
-                        operation = ""; cameraOn = false; timer.Stop(); ClearPreview();
+                        operation = ""; cameraOn = false; timer.Stop(); scanTickClock.Reset(); ClearPreview(); UpdateControls();
                     }
                 }
                 else
@@ -390,10 +431,10 @@ namespace Viso
                     var attempt = result.Child("attempt"); ApplyAttempt(attempt);
                     if (attempt.Text("state") != "scanning")
                     {
-                        operation = "finishing"; Ring.Active = false; UpdateControls(); Log(attempt.Text("message"), attempt.Text("state") == "unlocked" ? "success" : "info");
+                        operation = "finishing"; tickPending = false; Ring.Active = false; UpdateControls(); Log(attempt.Text("message"), attempt.Text("state") == "unlocked" ? "success" : "info");
                         await engine.Send("camera.stop");
                         if (ticket != epoch || closed) return;
-                        operation = ""; cameraOn = false; timer.Stop(); ClearPreview();
+                        operation = ""; cameraOn = false; timer.Stop(); scanTickClock.Reset(); ClearPreview(); UpdateControls();
                     }
                     else if (result.Flag("prompt_pending"))
                     {
@@ -407,8 +448,8 @@ namespace Viso
             {
                 if (ticket == epoch && !closed) { operation = ""; Ring.Active = false; failure = error; Fail(error); }
             }
-            finally { ticking = false; if (!closed) UpdateControls(); }
-            if (failure != null) { try { await StopCamera(); } catch { } }
+            finally { ticking = false; ScheduleFrameTick(); }
+            if (failure != null) { try { await StopCamera(); } catch { } finally { if (!closed) UpdateControls(); } }
         }
         private void ApplyEnrollment(Dictionary<string, object> enrollment)
         {
@@ -723,10 +764,10 @@ namespace Viso
         private void Close()
         {
             Find<PasswordBox>("SignInPassword").Clear();
-            closed = true; epoch++; timer.Stop(); Ring.Active = false; Motion.StopAll();
+            closed = true; epoch++; timer.Stop(); scanTickClock.Reset(); Ring.Active = false; Motion.StopAll();
             SystemParameters.StaticPropertyChanged -= OnSystemSettings; SystemEvents.SessionSwitch -= OnSessionSwitch; SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             if (engine != null) { engine.Event -= EngineEvent; engine.Dispose(); }
-            ClearImages(); lock (previewGate) nextPreview = null;
+            ClearImages(); ClearPreview();
         }
     }
 }

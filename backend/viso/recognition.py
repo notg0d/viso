@@ -22,6 +22,21 @@ MODEL_ID = "sface-2021dec-yunet-2023mar-v1"
 DEFAULT_THRESHOLD = 0.55
 
 
+def opencv_thread_count() -> int:
+    available = getattr(os, "process_cpu_count", os.cpu_count)() or 2
+    default = min(available, 4)
+    try:
+        requested = int(os.environ.get("VISO_OPENCV_THREADS", ""))
+    except ValueError:
+        return default
+    return requested if 1 <= requested <= min(available, 32) else default
+
+
+# OpenCV's setting is process-wide. Set it before the camera and model threads
+# can run concurrently, not from the model constructor during cold sign-in.
+cv2.setNumThreads(opencv_thread_count())
+
+
 class InputError(ValueError):
     pass
 
@@ -142,7 +157,6 @@ class FaceEngine:
             if hashlib.sha256(payload).hexdigest() != model["sha256"]:
                 raise RuntimeError(f"Model checksum failed: {path.name}. Extract a verified Viso release ZIP again, or re-run source setup.")
             payloads[model["file"]] = payload
-        cv2.setNumThreads(min(os.cpu_count() or 2, 4))
         # OpenCV's filename overload uses narrow Windows paths. Python reads
         # Unicode paths correctly; the buffer overload keeps models in memory.
         empty_config = np.empty(0, dtype=np.uint8)
