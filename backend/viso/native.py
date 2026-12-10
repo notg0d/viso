@@ -20,6 +20,7 @@ import numpy as np
 
 from .recognition import FaceEngine, MODEL_ID
 from .service import ApiError, SandboxService
+from .sessions import ATTEMPT_TIMEOUT
 from .storage import ProfileStore
 from .lighting import ExposureTuner, measure_lighting
 
@@ -30,13 +31,20 @@ class Camera:
     START_TIMEOUT = 12
     STOP_TIMEOUT = 3
     FIRST_FRAME_READS = 3
+    MAX_SAMPLE_AGE = .7
 
-    def __init__(self, emit, preview=True):
+    def __init__(self, emit, preview=True, notify_frames=False):
         self.emit = emit
         self.preview = preview
+        self.notify_frames = notify_frames
         self.lock = threading.Lock()
+        self.frame_ready = threading.Condition(self.lock)
         self.frames = deque(maxlen=6)
         self.latest = None
+        self.latest_preview = None
+        self.preview_wakeup = threading.Event()
+        self.preview_shutdown = threading.Event()
+        self.preview_thread = None
         self.error = None
         self.stopped = threading.Event()
         self.thread = None
@@ -45,6 +53,51 @@ class Camera:
         self.sample_times = deque(maxlen=40)
         self.unreleased_device = None
         self.control_revision = 0
+        self.buffer_overruns = 0
+
+    def _start_preview(self):
+        if self.preview_thread is None and self.preview:
+            self.preview_thread = threading.Thread(target=self._preview_loop, name="viso-preview", daemon=True)
+            self.preview_thread.start()
+
+    def _preview_loop(self):
+        """Encode only the newest preview away from the time-sensitive capture loop."""
+        while True:
+            self.preview_wakeup.wait()
+            self.preview_wakeup.clear()
+            with self.lock:
+                preview = self.latest_preview
+                self.latest_preview = None
+            if self.preview_shutdown.is_set():
+                return
+            if preview is None:
+                continue
+            try:
+                self._encode_preview(*preview)
+            except (cv2.error, OSError):
+                # Display work is optional. An encoder or pipe failure cannot
+                # cancel the camera or change any recognition evidence.
+                pass
+            finally:
+                del preview
+
+    def _encode_preview(self, image, lighting, exposure, generation):
+        if max(image.shape[:2]) > 720:
+            scale = 720 / max(image.shape[:2])
+            image = cv2.resize(image, (round(image.shape[1] * scale), round(image.shape[0] * scale)))
+        ok, jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if (ok and not self.preview_shutdown.is_set() and generation == self.generation
+                and not self.stopped.is_set()):
+            self.emit({"event": "preview", "image": base64.b64encode(jpeg).decode("ascii"),
+                       "generation": generation, "lighting": lighting, "exposure": exposure})
+
+    def close(self):
+        self.preview_shutdown.set()
+        with self.lock:
+            self.latest_preview = None
+        self.preview_wakeup.set()
+        if self.preview_thread is not None:
+            self.preview_thread.join(timeout=self.STOP_TIMEOUT)
 
     def evidence_revision(self):
         with self.lock:
@@ -67,6 +120,7 @@ class Camera:
             latest = self.latest
             times = list(self.sample_times)
             result["buffered_frames"] = len(self.frames)
+            result["buffer_overruns"] = self.buffer_overruns
         active = self.thread is not None and self.thread.is_alive()
         result.update(running=active and latest is not None and not self.stopped.is_set() and not self.error,
                       driver_active=active, stop_requested=self.stopped.is_set(),
@@ -81,19 +135,21 @@ class Camera:
         if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index <= 32:
             raise ApiError("Choose an available camera.")
         self.stop()
-        self.error = None
-        self.stopped.clear()
+        self._start_preview()
         started = monotonic()
         deadline = started + self.START_TIMEOUT
         with self.lock:
+            self.error = None
+            self.generation += 1
+            generation = self.generation
+            self.stopped.clear()
             self.sample_times.clear()
+            self.buffer_overruns = 0
             self.details = {"index": index, "backend": None, "width": None, "height": None,
                             "startup_ms": None, "failure": None, "attempts": [],
                             "exposure": "off", "lighting": None}
         opened = threading.Event()
         startup_complete = False
-        self.generation += 1
-        generation = self.generation
 
         def capture():
             nonlocal startup_complete
@@ -194,10 +250,12 @@ class Camera:
                         lighting = measure_lighting(image)
                         last_lighting = now
                     if tuner.update(now, lighting):
-                        with self.lock:
+                        with self.frame_ready:
                             self.control_revision += 1
                             self.latest = None
                             self.frames.clear()
+                            self.latest_preview = None
+                            self.frame_ready.notify_all()
                     with self.lock:
                         self.details.update(lighting=lighting, exposure=tuner.state)
                     if not tuner.ready or now < tuner.settling_until:
@@ -215,36 +273,41 @@ class Camera:
                     # Recognition owns raw, immutable samples. JPEG is only a UI
                     # transport, never an intermediate inference representation.
                     image.setflags(write=False)
-                    with self.lock:
+                    enqueue_preview = False
+                    with self.frame_ready:
                         if self.stopped.is_set():
                             break
+                        notify_frames = self.notify_frames and not self.frames
+                        if len(self.frames) == self.frames.maxlen:
+                            self.buffer_overruns += 1
                         self.latest = (now, image)
                         self.frames.append(self.latest)
+                        self.frame_ready.notify()
                         self.sample_times.append(now)
                         self.details.update(width=width, height=height)
                         if not startup_complete:
                             self.details["startup_ms"] = round((now - started) * 1000, 1)
+                        if self.preview and now - last_preview >= 1 / 15:
+                            last_preview = now
+                            self.latest_preview = (image, lighting, tuner.state, generation)
+                            enqueue_preview = True
                     startup_complete = True
                     opened.set()
-                    if self.preview and now - last_preview >= 1 / 15:
-                        last_preview = now
-                        view = image
-                        if max(image.shape[:2]) > 720:
-                            scale = 720 / max(image.shape[:2])
-                            view = cv2.resize(image, (round(image.shape[1] * scale), round(image.shape[0] * scale)))
-                        ok, jpeg = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 80])
-                        if ok and not self.stopped.is_set():
-                            self.emit({"event": "preview", "image": base64.b64encode(jpeg).decode("ascii"), "generation": generation,
-                                       "lighting": lighting, "exposure": tuner.state})
+                    if notify_frames:
+                        self.emit({"event": "frames_available", "generation": generation})
+                    if enqueue_preview:
+                        self.preview_wakeup.set()
                     image = None
             except Exception as error:
                 if not self.stopped.is_set():
-                    self.error = error.message if isinstance(error, ApiError) else "Camera driver failed. Close Viso and restart the camera."
-                    with self.lock:
+                    with self.frame_ready:
+                        self.error = error.message if isinstance(error, ApiError) else "Camera driver failed. Close Viso and restart the camera."
                         if self.details["failure"] != "release_failed":
                             self.details["failure"] = "capture_failed" if startup_complete else "startup_failed"
                         self.latest = None
                         self.frames.clear()
+                        self.latest_preview = None
+                        self.frame_ready.notify_all()
                     self.emit({"event": "camera_error", "message": self.error, "generation": generation})
             finally:
                 try:
@@ -252,11 +315,13 @@ class Camera:
                 except Exception:
                     # Retire this Camera, even if a failed release killed its
                     # thread. Reusing it cannot safely establish sole ownership.
-                    self.error = "Camera driver did not release the device. Close Viso and restart the camera."
-                    with self.lock:
+                    with self.frame_ready:
+                        self.error = "Camera driver did not release the device. Close Viso and restart the camera."
                         self.details["failure"] = "release_failed"
                         self.latest = None
                         self.frames.clear()
+                        self.latest_preview = None
+                        self.frame_ready.notify_all()
                 finally:
                     opened.set()
 
@@ -276,11 +341,13 @@ class Camera:
                 "exposure": self.details["exposure"]}
 
     def stop(self):
-        self.stopped.set()
         # Drop retained camera images immediately, even if a driver blocks join.
-        with self.lock:
+        with self.frame_ready:
+            self.stopped.set()
             self.latest = None
             self.frames.clear()
+            self.latest_preview = None
+            self.frame_ready.notify_all()
         if self.thread is not None:
             self.thread.join(timeout=self.STOP_TIMEOUT)
             if self.thread.is_alive():
@@ -290,6 +357,7 @@ class Camera:
         with self.lock:
             self.latest = None
             self.frames.clear()
+            self.latest_preview = None
             release_failed = self.details.get("failure") == "release_failed"
         if release_failed:
             raise ApiError("Camera driver did not release the device. Close Viso and restart the camera.")
@@ -298,23 +366,38 @@ class Camera:
         with self.lock:
             self.frames.clear()
 
+    def wait_for_new_frame(self, after, deadline, revision):
+        """Wait until the next tick can make progress or must check for a fault."""
+        with self.frame_ready:
+            now = monotonic()
+            fresh_until = self.latest[0] + self.MAX_SAMPLE_AGE if self.latest is not None else now
+            self.frame_ready.wait_for(
+                lambda: self.stopped.is_set() or self.error is not None or self.control_revision != revision
+                or bool(self.frames and self.frames[-1][0] > after),
+                timeout=max(0, min(fresh_until, deadline) - now),
+            )
+
     def frame(self):
         return self.sample()[1]
 
-    def sample(self):
+    def sample(self, *, drain=False):
+        # Enrollment uses only the newest frame and rearms its desktop notice
+        # atomically. Unlock drains the original ordered batch with take().
         with self.lock:
             latest = self.latest
-        if self.error:
-            raise ApiError(self.error)
-        if latest is None or monotonic() - latest[0] > .7:
+            if drain:
+                self.frames.clear()
+            if self.error:
+                raise ApiError(self.error)
+        if latest is None or monotonic() - latest[0] > self.MAX_SAMPLE_AGE:
             raise ApiError("No fresh camera frame. Start your camera again.")
         return latest
 
     def take(self, after):
-        if self.error:
-            raise ApiError(self.error)
         now = monotonic()
         with self.lock:
+            if self.error:
+                raise ApiError(self.error)
             frames = [frame for frame in self.frames if frame[0] > after and now - frame[0] < .45]
             self.frames.clear()
         return frames
@@ -329,6 +412,7 @@ class NativeHost:
         self.capture_after = 0
         self.awaiting_prompt = False
         self.attempt_revision = None
+        self.attempt_timing = None
 
     def cancel(self):
         if self.enrollment_id and self.service.enrollment is not None:
@@ -347,6 +431,15 @@ class NativeHost:
             self.cancel()
             raise ApiError("Camera exposure changed. Start a new scan for a fresh blink challenge.", 409)
 
+    def wait_for_attempt_frame(self):
+        attempt = self.service.attempts[self.attempt_id]
+        self.camera.wait_for_new_frame(self.capture_after, attempt.started_at + ATTEMPT_TIMEOUT,
+                                       self.attempt_revision)
+
+    def mark_attempt_time(self, stage, at):
+        attempt = self.service.attempts[self.attempt_id]
+        self.attempt_timing.setdefault(stage, round((at - attempt.started_at) * 1000, 1))
+
     def handle(self, command, data):
         dispatch = self.service.dispatch
         if command == "diagnostics":
@@ -354,12 +447,15 @@ class NativeHost:
                 mediapipe_version = version("mediapipe")
             except PackageNotFoundError:
                 mediapipe_version = None
+            camera = self.camera.diagnostics()
+            camera["attempt_timing_ms"] = dict(self.attempt_timing) if self.attempt_timing is not None else None
             return {"schema": 1, "runtime": {"python": ".".join(map(str, sys.version_info[:3])),
-                    "bits": struct.calcsize("P") * 8, "isolated": bool(sys.flags.isolated),
-                    "numpy": np.__version__, "opencv": cv2.__version__, "mediapipe": mediapipe_version},
-                    "engine": {"ready": self.service.engine is not None, "loading": self.service.engine_loading,
-                               "model": MODEL_ID}, "storage": self.service.store.label,
-                    "storage_error": bool(self.service.store.error), "camera": self.camera.diagnostics()}
+                     "bits": struct.calcsize("P") * 8, "isolated": bool(sys.flags.isolated),
+                     "numpy": np.__version__, "opencv": cv2.__version__, "opencv_threads": cv2.getNumThreads(),
+                     "mediapipe": mediapipe_version},
+                     "engine": {"ready": self.service.engine is not None, "loading": self.service.engine_loading,
+                                "model": MODEL_ID}, "storage": self.service.store.label,
+                     "storage_error": bool(self.service.store.error), "camera": camera}
         if command == "status":
             result = dispatch("GET", "/api/status")
             result.pop("token", None)
@@ -390,7 +486,7 @@ class NativeHost:
         if command == "enrollment.tick":
             if not self.enrollment_id:
                 raise ApiError("Start enrollment first.")
-            captured, image = self.camera.sample()
+            captured, image = self.camera.sample(drain=True)
             if captured <= self.capture_after:
                 return {"enrollment": self.service.enrollment.public()}
             self.capture_after = captured
@@ -407,6 +503,7 @@ class NativeHost:
             result = dispatch("POST", "/api/attempts", {"source": "camera", "threshold": data.get("threshold", .55)})
             self.attempt_id = result["id"]
             self.attempt_revision = self.camera.evidence_revision()
+            self.attempt_timing = {}
             self.capture_after = self.service.attempts[self.attempt_id].started_at
             self.camera.discard()
             return {"attempt": result}
@@ -415,6 +512,8 @@ class NativeHost:
             # Called only after the native UI has presented the new prompt.
             # Discard frames captured before that point, including in-flight ones.
             self.capture_after = monotonic()
+            if self.awaiting_prompt:
+                self.mark_attempt_time("first_prompt_ack", self.capture_after)
             self.camera.discard()
             self.awaiting_prompt = False
             return {"acknowledged": True}
@@ -423,14 +522,17 @@ class NativeHost:
                 raise ApiError("Start an unlock test first.")
             self.require_attempt_revision()
             attempt = self.service.attempts[self.attempt_id]
-            if monotonic() - attempt.started_at > 20:
-                return {"attempt": attempt.observe(None)}
+            now = monotonic()
+            if now - attempt.started_at > ATTEMPT_TIMEOUT:
+                self.mark_attempt_time("result", now)
+                return {"attempt": attempt.observe(None, now=now)}
             if self.awaiting_prompt:
                 return {"attempt": attempt.public(), "prompt_pending": True}
             samples = self.camera.take(self.capture_after)
             if not samples:
                 self.camera.frame()  # Detect a stopped/disconnected camera.
                 return {"attempt": attempt.public()}
+            self.mark_attempt_time("first_frame", samples[0][0])
             challenge = attempt.challenge
             result = dispatch("POST", "/api/attempts/" + self.attempt_id + "/frames", {"frames": [
                 {"offset_ms": (captured - attempt.started_at) * 1000, "image": image}
@@ -440,7 +542,10 @@ class NativeHost:
             self.capture_after = samples[-1][0]
             if attempt.challenge != challenge:
                 self.awaiting_prompt = True
+                self.mark_attempt_time("first_prompt", monotonic())
                 result["prompt_pending"] = True
+            if result["attempt"]["state"] != "scanning":
+                self.mark_attempt_time("result", monotonic())
             return result
         if command == "analyze":
             return dispatch("POST", "/api/analyze", {"image": data.get("image") or self.camera.frame()})
@@ -457,6 +562,60 @@ class NativeHost:
         raise ApiError("Unknown desktop command.", 404)
 
 
+class DesktopOutput:
+    """Coalesce capture notices without writing stdout on the capture thread."""
+
+    def __init__(self):
+        self.write_lock = threading.Lock()
+        self.available = threading.Condition()
+        self.notices = {}
+        self.closed = False
+        self.sender = threading.Thread(target=self._send_notices, name="viso-notices", daemon=True)
+        self.sender.start()
+
+    def emit(self, message):
+        line = json.dumps(message, ensure_ascii=True, allow_nan=False)
+        with self.write_lock:
+            print(line, flush=True)
+
+    def camera_event(self, message):
+        kind = message["event"]
+        if kind == "preview":
+            # The encoder owns this call. Drop optional JPEGs rather than wait
+            # behind a control write. The actual pipe still has one writer at a time.
+            line = json.dumps(message, ensure_ascii=True, allow_nan=False)
+            if self.write_lock.acquire(blocking=False):
+                try:
+                    print(line, flush=True)
+                finally:
+                    self.write_lock.release()
+        else:
+            with self.available:
+                if not self.closed:
+                    self.notices[kind] = message
+                    self.available.notify()
+
+    def _send_notices(self):
+        while True:
+            with self.available:
+                self.available.wait_for(lambda: self.closed or self.notices)
+                if self.closed:
+                    return
+                kind = "camera_error" if "camera_error" in self.notices else "frames_available"
+                message = self.notices.pop(kind)
+            try:
+                self.emit(message)
+            except OSError:
+                return  # The desktop has closed its end of the pipe.
+
+    def close(self):
+        with self.available:
+            self.closed = True
+            self.notices.clear()
+            self.available.notify()
+        self.sender.join(timeout=Camera.STOP_TIMEOUT)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Viso native recognition worker")
     parser.add_argument("--ephemeral", action="store_true")
@@ -464,13 +623,9 @@ def main():
     args = parser.parse_args()
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
-    output_lock = threading.Lock()
-
-    def emit(message):
-        with output_lock:
-            print(json.dumps(message, ensure_ascii=True, allow_nan=False), flush=True)
-
-    camera = Camera(emit)
+    output = DesktopOutput()
+    emit = output.emit
+    camera = Camera(output.camera_event, notify_frames=True)
     service = SandboxService(None, ProfileStore(args.data_dir, args.ephemeral), "Loading recognition models…")
     service.engine_loading = True
     host = NativeHost(service, camera)
@@ -516,9 +671,13 @@ def main():
             host.cancel()
             camera.stop()
         finally:
-            loader.join()
-            if service.engine is not None:
-                service.engine.close()
+            try:
+                camera.close()
+                loader.join()
+                if service.engine is not None:
+                    service.engine.close()
+            finally:
+                output.close()
 
 
 if __name__ == "__main__":

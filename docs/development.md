@@ -77,6 +77,16 @@ To reproduce the matcher component benchmark:
 .\.venv\Scripts\python.exe scripts\benchmark_matcher.py
 ```
 
+To compare OpenCV thread counts in a source checkout, set `VISO_OPENCV_THREADS` before starting Viso. For example, on a machine that has at least six logical CPUs:
+
+```powershell
+$env:VISO_OPENCV_THREADS = '6'
+.\scripts\start.ps1 -Ephemeral
+Remove-Item Env:VISO_OPENCV_THREADS
+```
+
+The default is four threads, or fewer if fewer CPUs are available. The worker ignores values outside `1` through the smaller of 32 and the available logical CPU count. The setting does not change OpenBLAS or MediaPipe thread counts. Compare median and 95th-percentile frame time, CPU use, and the camera buffer-overrun count. Keep the camera, lighting, and power mode the same between runs. An interactive shell setting does not change the environment of the installed Windows service.
+
 ## Browser experiment
 
 On `test`, the browser package is isolated in `experiments/browser/`, not a root workspace or desktop dependency. It is excluded from `main`. Its `package-lock.json` moves with it and dependency versions remain unchanged. [Bench instructions and compatibility limits](https://github.com/notg0d/viso/blob/test/experiments/browser/README.md).
